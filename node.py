@@ -12,7 +12,8 @@ PEERS = os.environ["PEERS"].split(",")
 lamport = 0
 vc = {NODE_ID: 0}
 seen = {}
-pending = {}
+store = {}
+write_counters = {}
 messages = []
 received = set()
 lock = threading.Lock()
@@ -74,6 +75,27 @@ def deliver_pending():
         if not delivered:
             break
 
+def before_or_equal(a, b):
+    return all(
+        count <= b.get(node, 0)
+        for node, count in a.items()
+    )
+
+
+def merge_version(key, version):
+    versions = store.get(key, [])
+
+    for old in versions:
+        if before_or_equal(version["vc"], old["vc"]):
+            return
+
+    store[key] = [
+        old for old in versions
+        if not before_or_equal(old["vc"], version["vc"])
+    ]
+
+    store[key].append(version)
+
 class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body):
@@ -97,7 +119,13 @@ class Handler(BaseHTTPRequestHandler):
                 result = list(messages)
             return self.reply(200, {"messages": result})
 
-        self.reply(404, {"error": "not found"})
+        if self.path.startswith("/kv/"):
+            key = self.path[4:]
+
+            with lock:
+                versions = list(store.get(key, []))
+
+            return self.reply(200, {"versions": versions})
 
     def do_POST(self):
         global lamport
@@ -128,6 +156,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/receive":
             message = self.body()
+
+            if message.get("kind") == "kv":
+                with lock:
+                    merge_version(
+                        message["key"],
+                        message["version"]
+                    )
+
+                return self.reply(200, {"ok": True})
+
             message_id = (message["from"], message["lamport"])
 
             with lock:
@@ -139,7 +177,40 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})
+        if self.path.startswith("/kv/"):
+            key = self.path[4:]
+            body = self.body()
+
+            with lock:
+                context = body.get("context", {}).copy()
+
+                counter = max(
+                    write_counters.get(key, 0),
+                    context.get(NODE_ID, 0)
+                ) + 1
+
+                write_counters[key] = counter
+                context[NODE_ID] = counter
+
+                version = {
+                    "value": body["value"],
+                    "vc": context
+                }
+
+                merge_version(key, version)
+
+                message = {
+                    "kind": "kv",
+                    "key": key,
+                    "version": version
+                }
+
+                for peer in PEERS:
+                    outboxes[peer].put(message)
+
+            return self.reply(200, {"ok": True})
+
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
