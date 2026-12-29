@@ -3,6 +3,7 @@ import os
 import threading
 import time
 import queue
+import uuid
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -15,6 +16,13 @@ seen = {}
 pending = {}
 store = {}
 write_counters = {}
+balance = 1000
+snapshots = {}
+received_transfers = set()
+peer_addresses = {
+    peer.split(":")[0]: peer
+    for peer in PEERS
+}
 messages = []
 received = set()
 lock = threading.Lock()
@@ -97,6 +105,24 @@ def merge_version(key, version):
 
     store[key].append(version)
 
+def start_snapshot(sid):
+    snapshots[sid] = {
+        "balance": balance,
+        "in_flight": {
+            node: [] for node in peer_addresses
+        },
+        "waiting": set(peer_addresses)
+    }
+
+    marker = {
+        "kind": "marker",
+        "id": sid,
+        "from": NODE_ID
+    }
+
+    for peer in PEERS:
+        outboxes[peer].put(marker)
+
 class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body):
@@ -127,10 +153,71 @@ class Handler(BaseHTTPRequestHandler):
                 versions = list(store.get(key, []))
 
             return self.reply(200, {"versions": versions})
+
+        if self.path == "/balance":
+            with lock:
+                result = balance
+
+            return self.reply(200, {
+                "balance": result
+            })
+
+        if self.path.startswith("/snapshot/"):
+            sid = self.path[10:]
+
+            with lock:
+                snap = snapshots.get(sid)
+
+                if snap is None:
+                    return self.reply(404, {
+                        "error": "not found"
+                    })
+
+                result = {
+                    "done": not snap["waiting"],
+                    "balance": snap["balance"],
+                    "in_flight": {
+                        node: amounts.copy()
+                        for node, amounts
+                        in snap["in_flight"].items()
+                    }
+                }
+
+            return self.reply(200, result)
+
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        global lamport
+        global lamport, balance
+
+        if self.path == "/transfer":
+            body = self.body()
+            amount = body["amount"]
+            target = body["to"]
+
+            with lock:
+                balance -= amount
+
+                message = {
+                    "kind": "transfer",
+                    "id": uuid.uuid4().hex,
+                    "from": NODE_ID,
+                    "amount": amount
+                }
+
+                outboxes[peer_addresses[target]].put(
+                    message
+                )
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/snapshot":
+            sid = uuid.uuid4().hex
+
+            with lock:
+                start_snapshot(sid)
+
+            return self.reply(200, {"id": sid})
 
         if self.path == "/say":
             body = self.body()
@@ -158,6 +245,39 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/receive":
             message = self.body()
+
+            if message.get("kind") == "transfer":
+                with lock:
+                    mid = message["id"]
+
+                    if mid not in received_transfers:
+                        sender = message["from"]
+                        amount = message["amount"]
+
+                        for snap in snapshots.values():
+                            if sender in snap["waiting"]:
+                                snap["in_flight"][sender].append(
+                                    amount
+                                )
+
+                        balance += amount
+                        received_transfers.add(mid)
+
+                return self.reply(200, {"ok": True})
+
+            if message.get("kind") == "marker":
+                with lock:
+                    sid = message["id"]
+                    sender = message["from"]
+
+                    if sid not in snapshots:
+                        start_snapshot(sid)
+
+                    snapshots[sid]["waiting"].discard(
+                        sender
+                    )
+
+                return self.reply(200, {"ok": True})
 
             if message.get("kind") == "kv":
                 with lock:
