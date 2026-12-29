@@ -12,6 +12,7 @@ PEERS = os.environ["PEERS"].split(",")
 lamport = 0
 vc = {NODE_ID: 0}
 seen = {}
+pending = {}
 store = {}
 write_counters = {}
 messages = []
@@ -126,6 +127,7 @@ class Handler(BaseHTTPRequestHandler):
                 versions = list(store.get(key, []))
 
             return self.reply(200, {"versions": versions})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         global lamport
